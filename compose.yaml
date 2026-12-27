@@ -1,0 +1,46 @@
+# Two containers:
+#   db   PostgreSQL: users, follows, tweets, timeline_entries
+#   app  the Java API (hybrid fan-out lives here and in the SQL it runs)
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: twitter
+      POSTGRES_USER: twitter
+      POSTGRES_PASSWORD: learning-only
+    volumes:
+      # Named volume: data survives "docker compose down", but not "docker compose down -v".
+      - twitter-data:/var/lib/postgresql/data
+      # Scripts in this folder run once, when the data volume is empty.
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    ports:
+      # Only for you: lets psql on your computer reach the database.
+      # Port 5433 (not 5432) so it does not clash with a PostgreSQL you may already have installed.
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twitter -d twitter"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build: .
+    image: twitter-learning:local
+    restart: unless-stopped
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/twitter
+      DB_USER: twitter
+      DB_PASSWORD: learning-only
+      PORT: "8080"
+      # Demo value. An account with 3 or more followers counts as a celebrity.
+      CELEBRITY_THRESHOLD: "3"
+    ports:
+      # Bound to this computer only. The demo has no login, so it must not be reachable from outside.
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  twitter-data:
