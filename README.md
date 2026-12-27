@@ -1,5 +1,7 @@
 # Twitter (X) home timeline: hybrid fan-out
 
+[![tests](https://github.com/KVLMadhav/twitterSD/actions/workflows/test.yml/badge.svg)](https://github.com/KVLMadhav/twitterSD/actions/workflows/test.yml)
+
 A small Twitter backend in plain **Java 17** and **PostgreSQL**, built to study one design problem: how to keep timelines fast without letting one celebrity tweet trigger millions of writes.
 
 | Author | What happens on post | What happens on read |
@@ -23,6 +25,15 @@ docker compose down
 
 The demo sets the celebrity threshold to 3 followers (`CELEBRITY_THRESHOLD` in `compose.yaml`). Look at `timelineRowsWritten` in the post responses: 3 for ada's pushed tweet, 1 for her celebrity tweet.
 
+## Test it
+
+```bash
+docker compose down -v && docker compose up --build -d
+bash scripts/verify.sh          # 31 end-to-end checks, including two race tests
+```
+
+GitHub Actions runs the same script on every push, plus a database-down check.
+
 ## API
 
 | Method and path | Purpose |
@@ -45,4 +56,4 @@ The demo sets the celebrity threshold to 3 followers (`CELEBRITY_THRESHOLD` in `
 
 ## Limits
 
-This is a learning project, not a production service. It has no login, no backfill when you follow someone, no trimming of old timeline rows, and no load test. The Docker and Maven builds have not been verified yet; see `VERIFICATION.md`.
+This is a learning project, not a production service. It has no login, no backfill when you follow someone, no trimming of old timeline rows, and no load test. See `VERIFICATION.md` for what has and has not been tested.

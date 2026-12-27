@@ -5,7 +5,7 @@
 
 > **How to read this guide.** Parts 1–11 are design only. Do not skip them: in an interview, the design is 80% of your score. Part 12 has the code, Part 13 the commands. Everything marked **[FUTURE]** is *only discussed*. It is not in the project.
 >
-> **What was actually run.** I compiled and ran this exact code on JDK 21 (`--release 17`) against a real PostgreSQL 16 and executed the demo script, the race tests, a database-down test and `EXPLAIN ANALYZE` on a larger scratch dataset. The outputs in this guide are copied from those runs. Docker and Maven were **not** available in that environment, so `docker compose up --build`, the Dockerfile and the Maven build are still untested. See `VERIFICATION.md` for the full list.
+> **What was actually run.** I compiled and ran this exact code on JDK 21 (`--release 17`) against a real PostgreSQL 16 and executed the demo script, the race tests, a database-down test and `EXPLAIN ANALYZE` on a larger scratch dataset. The outputs in this guide are copied from those runs. GitHub Actions then builds the Docker image with Maven, starts it with PostgreSQL 17 and runs 31 end-to-end checks on every push. See `VERIFICATION.md` for the full list.
 
 **Contents:** Part 1 Scope · Part 2 Unique feature · Part 3 Requirements · Part 4 Capacity · Part 5 High-level design · Part 6 API · Part 7 Database · Part 8 Low-level design and flows · Part 9 Deep dive · Part 10 Failures and trade-offs · Part 11 Scaling · Part 12 Code · Part 13 Run and verify · Part 14 Design-to-code map · Part 15 Interview Q&A · Final consistency check
 
@@ -967,7 +967,7 @@ Transactions (no half writes), constraints (no invalid rows), foreign keys (no d
 7. **New connection per call**, no pool, so absolute throughput is low. I did not benchmark it.
 8. **Fan-out snapshot:** a follower who follows during a fan-out may miss that one tweet.
 9. **Threshold is a count.** A real system might also look at activity, or let the operator pin an account to PULL.
-10. **Not tested here:** the Docker build and `docker compose up` (Part 14).
+10. **Not load-tested**, and a crash in the middle of a fan-out was not simulated (Part 14).
 
 ---
 
@@ -1022,7 +1022,7 @@ In my expected order:
 
 # PART 12 — Complete working Java project
 
-**Stack:** Java 17 (JDK's built-in `HttpServer`), JDBC with the PostgreSQL driver and Jackson for JSON (the only two libraries), PostgreSQL 17, Docker Compose. Spring Boot is allowed by the brief but not used: with seven endpoints, the plain JDK keeps every step visible. No tests framework is included; the demo script and the race tests in Part 13 are the tests.
+**Stack:** Java 17 (JDK's built-in `HttpServer`), JDBC with the PostgreSQL driver and Jackson for JSON (the only two libraries), PostgreSQL 17, Docker Compose. Spring Boot is allowed by the brief but not used: with seven endpoints, the plain JDK keeps every step visible. No test framework is included; `scripts/verify.sh` is the automated end-to-end test, and GitHub Actions runs it on every push.
 
 ## 12.1 Folder tree
 
@@ -1037,10 +1037,13 @@ twitter/
 ├── .dockerignore
 ├── .gitignore
 ├── .gitattributes
+├── .github/workflows/
+│   └── test.yml              # runs verify.sh on GitHub
 ├── db/
 │   └── schema.sql
 ├── scripts/
-│   └── demo.sh
+│   ├── demo.sh               # shows the behavior
+│   └── verify.sh             # checks it: pass/fail
 └── src/main/java/learning/twitter/
     ├── Main.java
     ├── Api.java                  ← HTTP layer
@@ -2143,7 +2146,7 @@ public final class Main {
 - **Importance:** without it Maven cannot compile or package the project, and the Docker build stops.
 - **Purpose:** sets Java 17, adds the PostgreSQL driver and Jackson, and builds one runnable "fat" jar.
 - **Connections:** used by the `Dockerfile` build stage; its manifest points at `learning.twitter.Main`.
-- **What to notice:** only two libraries. `ServicesResourceTransformer` keeps the driver's service file so `DriverManager` can find PostgreSQL inside the fat jar. *Note: the pom pins the same library versions the code was compiled and run with (`javac`, JDK 21, `--release 17`). The Maven build itself has not been run yet.*
+- **What to notice:** only two libraries. `ServicesResourceTransformer` keeps the driver's service file so `DriverManager` can find PostgreSQL inside the fat jar. *Note: the pom pins the same library versions the code was compiled and run with (`javac`, JDK 21, `--release 17`). GitHub Actions runs the Maven build inside the Docker image build.*
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -2440,9 +2443,166 @@ echo "after (expect followerCount = before + 10):"; curl -s "$BASE/users/1"; ech
 
 ---
 
+## 12.16 `scripts/verify.sh`
+
+- **Importance:** high. `demo.sh` only prints results; this script fails when a result is wrong, so a broken change cannot go unnoticed.
+- **Purpose:** 31 end-to-end checks: PUSH and PULL, the merged timeline, paging, safe retry, invalid input, crossing the threshold in both directions, unfollow, and both races.
+- **Connections:** calls the API with `curl` and checks a few rows directly in PostgreSQL through `docker compose exec`. Run by `.github/workflows/test.yml`.
+- **What to notice:** it needs a fresh database and stops if the `users` table is not empty. Set `CELEBRITY_THRESHOLD` to 1000 and five checks fail, which proves the test really covers the unique feature.
+
+```bash
+#!/usr/bin/env bash
+# Pass/fail end-to-end test. demo.sh shows you the behaviour; this script checks it and exits 1
+# if anything is wrong, so GitHub Actions can run it on every push.
+# Needs a FRESH database (docker compose down -v && docker compose up --build -d).
+
+BASE="${BASE:-http://localhost:8080}"
+# How to reach psql. The default uses the db container, so nothing extra needs installing.
+PSQL="${PSQL:-docker compose exec -T db psql -U twitter -d twitter}"
+passed=0; failed=0
+
+# call METHOD PATH [BODY] [HEADER] -> sets $status and $body
+call() {
+  local args=(-s -w '\n%{http_code}' -X "$1" "$BASE$2")
+  [ -n "${3:-}" ] && args+=(-H 'Content-Type: application/json' -d "$3")
+  [ -n "${4:-}" ] && args+=(-H "$4")
+  local out; out=$(curl "${args[@]}")
+  status="${out##*$'\n'}"; body="${out%$'\n'*}"
+}
+check() { # check NAME EXPECTED ACTUAL
+  if [ "$2" = "$3" ]; then passed=$((passed+1)); echo "PASS  $1"
+  else failed=$((failed+1)); echo "FAIL  $1"; echo "      expected: $2"; echo "      actual:   $3"; fi
+}
+field()  { printf '%s' "$body" | grep -oE "\"$1\":(\"[^\"]*\"|[^,}]*)" | head -1 | cut -d: -f2- | tr -d '"'; }
+items()  { printf '%s' "$body" | grep -oE '"tweetId":[0-9]+' | cut -d: -f2 | tr '\n' ' ' | sed 's/ $//'; }
+source_() { printf '%s' "$body" | grep -oE '"source":"[A-Z]+"' | cut -d'"' -f4 | tr '\n' ' ' | sed 's/ $//'; }
+sql()    { $PSQL -At -c "$1" </dev/null | tr -d '\r'; }
+
+[ "$(sql 'SELECT count(*) FROM users')" = "0" ] || { echo "Database is not empty (or not reachable). Start fresh: docker compose down -v"; exit 1; }
+
+# --- users and follows (ids: ada 1, bob 2, carol 3, dave 4, eve 5)
+for h in ada bob carol dave eve; do call POST /users "{\"handle\":\"$h\",\"displayName\":\"$h\"}"; done
+check "fifth user gets id 5" "201 5" "$status $(field id)"
+call POST /users '{"handle":"ADA","displayName":"x"}';  check "handles are case-insensitive" "409 HANDLE_TAKEN" "$status $(field error)"
+call PUT /users/2/following/5;  check "follow counts once" "true 1" "$(field changed) $(field followeeFollowerCount)"
+call PUT /users/2/following/5;  check "repeated follow changes nothing" "false 1" "$(field changed) $(field followeeFollowerCount)"
+
+# --- the unique feature: PUSH below the threshold, PULL at or above it
+call POST /users/5/tweets '{"body":"eve 1"}';  check "normal author is PUSH, follower + own row" "201 PUSH 2" "$status $(field delivery) $(field timelineRowsWritten)"
+call PUT /users/2/following/1; call PUT /users/3/following/1
+call POST /users/1/tweets '{"body":"ada 1"}';  check "2 followers is still PUSH" "PUSH 3" "$(field delivery) $(field timelineRowsWritten)"
+call PUT /users/4/following/1
+call GET /users/1;                             check "3 followers makes a celebrity" "3 true" "$(field followerCount) $(field celebrity)"
+call POST /users/1/tweets '{"body":"ada 2"}';  check "celebrity is PULL, one row written" "PULL 1" "$(field delivery) $(field timelineRowsWritten)"
+check "celebrity tweet is in nobody else's inbox" "1" "$(sql 'SELECT string_agg(user_id::text, chr(44)) FROM timeline_entries WHERE tweet_id = 3')"
+
+call GET /users/2/timeline;  check "follower sees both paths merged, newest first" "3 2 1 / PULLED INBOX INBOX" "$(items) / $(source_)"
+call GET /users/4/timeline;  check "late follower gets the PULL tweet, no backfill" "3" "$(items)"
+call GET /users/1/timeline;  check "author sees own tweets once" "3 2" "$(items)"
+call GET '/users/2/timeline?limit=2';           check "page 1 and its cursor" "3 2 / 2" "$(items) / $(field nextBefore)"
+call GET '/users/2/timeline?limit=2&before=2';  check "page 2 continues exactly there" "1 / null" "$(items) / $(field nextBefore)"
+
+# --- safe retry
+call POST /users/5/tweets '{"body":"once"}' 'Idempotency-Key: k1';   first=$(field tweetId); check "first post with a key" "201 false" "$status $(field replayed)"
+call POST /users/5/tweets '{"body":"once"}' 'Idempotency-Key: k1';   check "retry returns the same tweet" "200 true $first" "$status $(field replayed) $(field tweetId)"
+call POST /users/5/tweets '{"body":"other"}' 'Idempotency-Key: k1';  check "same key, other text is refused" "409 IDEMPOTENCY_KEY_REUSED" "$status $(field error)"
+
+# --- invalid input
+call POST /users/5/tweets "{\"body\":\"$(printf 'x%.0s' {1..280})\"}";  check "280 characters is allowed" "201" "$status"
+call POST /users/5/tweets "{\"body\":\"$(printf 'x%.0s' {1..281})\"}";  check "281 characters is refused" "400 TWEET_TOO_LONG" "$status $(field error)"
+call POST /users/5/tweets '{"body":"   "}';    check "blank tweet is refused" "400 EMPTY_TWEET" "$status $(field error)"
+call POST /users/5/tweets '{"bodyy":"typo"}';  check "unknown JSON field is refused" "400 INVALID_JSON" "$status $(field error)"
+call PUT /users/5/following/5;                 check "self-follow is refused" "400 SELF_FOLLOW" "$status $(field error)"
+call PUT /users/5/following/999;               check "unknown user" "404 USER_NOT_FOUND" "$status $(field error)"
+call GET '/users/5/timeline?limit=0';          check "limit is validated" "400 INVALID_LIMIT" "$status $(field error)"
+
+# --- dropping back below the threshold, then unfollow
+call DELETE /users/4/following/1
+call POST /users/1/tweets '{"body":"ada 3"}';  back=$(field tweetId); check "back to 2 followers is PUSH again" "PUSH 3" "$(field delivery) $(field timelineRowsWritten)"
+call GET /users/3/timeline;  check "PUSH, PULL, PUSH each appear once, in order" "$back 3 2 / INBOX PULLED INBOX" "$(items) / $(source_)"
+call DELETE /users/2/following/1
+call GET /users/2/timeline;  check "unfollow removes both kinds of tweet" "0" "$(printf '%s' "$body" | grep -c '"authorId":1,')"
+
+# --- races: the requests run in parallel on purpose
+codes=$(for i in 1 2 3 4 5 6 7 8; do
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/users/5/tweets" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: race' -d '{"body":"race"}' & done; wait)
+check "8 identical posts at once: one 201, seven 200" "1 7" "$(echo "$codes" | grep -c 201) $(echo "$codes" | grep -c 200)"
+check "8 identical posts at once: one row" "1" "$(sql "SELECT count(*) FROM tweets WHERE body = 'race'")"
+
+before=$(sql 'SELECT follower_count FROM users WHERE id = 1'); ids=()
+for i in 1 2 3 4 5 6 7 8 9 10; do call POST /users "{\"handle\":\"fan$i\",\"displayName\":\"fan$i\"}"; ids+=("$(field id)"); done
+for id in "${ids[@]}"; do curl -s -o /dev/null -X PUT "$BASE/users/$id/following/1" & done; wait
+check "10 follows at once add exactly 10" "$((before+10))" "$(sql 'SELECT follower_count FROM users WHERE id = 1')"
+check "every follower_count matches the follows table" "0" "$(sql 'SELECT count(*) FROM users u WHERE follower_count <> (SELECT count(*) FROM follows f WHERE f.followee_id = u.id)')"
+
+echo; echo "$passed passed, $failed failed"
+[ "$failed" -eq 0 ]
+```
+
+---
+
+## 12.17 `.github/workflows/test.yml`
+
+- **Importance:** medium. The app runs without it, but you would have to remember to run the tests yourself.
+- **Purpose:** on every push, builds the Docker image, starts both containers, runs `verify.sh`, checks the database-down behavior, then runs `demo.sh` on a fresh database.
+- **Connections:** uses `compose.yaml`, `Dockerfile`, `scripts/verify.sh` and `scripts/demo.sh`.
+- **What to notice:** the container logs are printed only if a step fails.
+
+```yaml
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the image and start the app with PostgreSQL
+        run: docker compose up --build -d
+
+      - name: Wait until the app answers
+        run: curl -s --retry 30 --retry-delay 2 --retry-all-errors --fail http://localhost:8080/health
+
+      - name: Run the end-to-end checks
+        run: bash scripts/verify.sh
+
+      - name: Database down gives 503, then the app recovers
+        run: |
+          docker compose stop db
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/users/1/timeline)
+          echo "while the database is down: $code"
+          test "$code" = 503
+          docker compose start db
+          curl -s --retry 30 --retry-delay 2 --retry-all-errors --fail http://localhost:8080/health
+
+      - name: The walkthrough script also runs on a fresh database
+        run: |
+          docker compose down -v
+          docker compose up -d
+          curl -s --retry 30 --retry-delay 2 --retry-all-errors --fail http://localhost:8080/health
+          bash scripts/demo.sh
+
+      - name: Show container logs if something failed
+        if: failure()
+        run: docker compose logs --no-color
+```
+
+---
+
 # PART 13 — Run, verify and explore
 
-> **Honest note:** the responses below are copied from my real run of this code (JDK 21 + PostgreSQL 16, outside Docker). I could not run `docker compose` here, so the Docker output lines (build logs, container status) are described, not pasted. Your `createdAt` values will differ.
+> **Note:** the responses below are copied from a real run of this code (JDK 21 + PostgreSQL 16, outside Docker). The Docker build and startup are tested by GitHub Actions; their output is described here, not pasted. Your `createdAt` values will differ.
 
 You need: **Docker Desktop** (or Docker Engine + Compose v2) and **curl**. On Windows, run the commands in **Git Bash** or **WSL** (the PowerShell alternative is at the end).
 
@@ -2585,7 +2745,7 @@ done | sort | uniq -c; wait
 before: {"id":1,...,"followerCount":2,"celebrity":false,...}
 after:  {"id":1,...,"followerCount":12,"celebrity":true,...}
 ```
-The one-command version of everything above is `./scripts/demo.sh` (run on a fresh database).
+The one-command version of everything above is `./scripts/demo.sh` (run on a fresh database). To *check* the results instead of reading them, run `bash scripts/verify.sh` on a fresh database; it should end with `31 passed, 0 failed`.
 
 **Database down (not in the script; I tested it by stopping PostgreSQL):**
 ```bash
@@ -2665,7 +2825,7 @@ docker compose down -v     # also delete the data (a fresh start next time)
 | Editing `schema.sql` has no effect | It runs only when the data volume is empty. Use `docker compose down -v`. |
 | JSON errors on Windows PowerShell | Use the PowerShell commands below, or Git Bash. |
 
-## 13.10 PowerShell alternative (**I did not run these**)
+## 13.10 PowerShell alternative (**not tested**)
 
 ```powershell
 $h = @{ 'Content-Type' = 'application/json' }
@@ -2984,7 +3144,7 @@ How to use this: read the **Simple answer** aloud until it sounds like you. Read
 ### Q40. What does your Dockerfile do?
 **Simple answer:** Two stages: build the jar with Maven, then copy only the jar into a small Java runtime image that runs as a non-root user.
 **Understand it:** The final image has no Maven and no source code, so it is smaller and safer.
-**Follow-up — "Did you run it?"** In this guide's environment I could not run Docker; I ran the same code directly. I say so in `VERIFICATION.md`.
+**Follow-up — "How do you know it works?"** GitHub Actions builds the image, starts both containers and runs 31 end-to-end checks on every push.
 
 ### Q41. What does `compose.yaml` set up?
 **Simple answer:** Two containers: PostgreSQL and the app. The app waits until the database is healthy.
@@ -3100,7 +3260,7 @@ The problem is celebrities. If an account has five million followers, one tweet 
 | Feature is useful, simple enough, and implemented | **Yes.** `DeliveryPolicy` (42 lines) + `postTweet` + `fanOutToFollowers` + `readTimeline`; all executed. |
 | Feature appears in requirements, architecture, APIs, schema, code, runnable examples, interview prep | **Yes.** Part 3 (F3), Part 5 (5.2/5.3), Part 6 (6.5, 6.6), Part 7 (`tweets.delivery`, partial index), Part 12 (four files), Part 13 (13.5), Part 15 (U1–U12). Traceability tables in 2.4 and 14.5. |
 | Diagrams match the actual files and behavior | **Yes.** The architecture diagram, class diagram (all 12 repository methods, `threshold()` included) and sequence diagrams follow the code. The **[FUTURE]** diagram in 5.4 is labeled and separate. |
-| Every code file has Importance and Purpose explanations | **Yes** (12.2–12.15, each with Importance, Purpose, Connections, What to notice). |
+| Every code file has Importance and Purpose explanations | **Yes** (12.2–12.17, each with Importance, Purpose, Connections, What to notice). |
 | Comments are useful and natural | **Yes.** Comments explain intent, a trade-off or a non-obvious rule (for example why the inbox is limited before the join). |
 | Runs on Java, PostgreSQL/SQL and Docker only | **Yes.** Runtime libraries are the PostgreSQL JDBC driver and Jackson, both inside the jar. No Redis, Kafka, frontend, cloud service or second database. |
 | Sample commands and requests match the code | **Yes.** The responses in Part 13 were produced by `scripts/demo.sh` and extra checks against this exact code. |
@@ -3108,8 +3268,8 @@ The problem is celebrities. If an account has five million followers, one tweet 
 
 ## What I could not verify (read this)
 
-- `docker compose up --build`, the `Dockerfile`, and the Maven build/shade step were **not run** (neither was available in the test environment). The code was compiled with `javac --release 17` on JDK 21 using PostgreSQL JDBC 42.7.15 and Jackson 2.23.0, the same versions `pom.xml` pins.
-- I ran against **PostgreSQL 16**, not the 17 image in `compose.yaml`. I used no features specific to 17.
+- The Docker and Maven builds run in GitHub Actions on Linux. Docker Desktop on Windows and macOS was not tested.
+- The `EXPLAIN ANALYZE` timings come from PostgreSQL 16. The end-to-end checks passed on both 16 and the 17 image.
 - The PowerShell commands (13.10) were not run.
 - No throughput or load benchmark was run. The only timings are single-query `EXPLAIN ANALYZE` numbers on synthetic data.
 - A server crash in the middle of fan-out was not simulated.
